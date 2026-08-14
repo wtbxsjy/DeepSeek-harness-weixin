@@ -333,7 +333,341 @@ function startsWith(data, prefix) {
   return prefix.every((byte, index) => data[index] === byte);
 }
 
+// src/markdown-filter.ts
+var StreamingMarkdownFilter = class _StreamingMarkdownFilter {
+  buf = "";
+  fence = false;
+  sol = true;
+  inl = null;
+  feed(delta) {
+    this.buf += delta;
+    return this.pump(false);
+  }
+  flush() {
+    return this.pump(true);
+  }
+  pump(eof) {
+    let out = "";
+    while (this.buf) {
+      const sLen = this.buf.length;
+      const sSol = this.sol;
+      const sFence = this.fence;
+      const sInl = this.inl;
+      if (this.fence) out += this.pumpFence(eof);
+      else if (this.inl) out += this.pumpInline(eof);
+      else if (this.sol) out += this.pumpSOL(eof);
+      else out += this.pumpBody(eof);
+      if (this.buf.length === sLen && this.sol === sSol && this.fence === sFence && this.inl === sInl) break;
+    }
+    if (eof && this.inl) {
+      const markers = { image: "![", bold3: "***", italic: "*", ubold3: "___", uitalic: "_" };
+      out += (markers[this.inl.type] ?? "") + this.inl.acc;
+      this.inl = null;
+    }
+    return out;
+  }
+  /** Inside a code fence: pass content and markers through verbatim. */
+  pumpFence(eof) {
+    if (this.sol) {
+      if (this.buf.length < 3 && !eof) return "";
+      if (this.buf.startsWith("```")) {
+        const nl2 = this.buf.indexOf("\n", 3);
+        if (nl2 !== -1) {
+          this.fence = false;
+          const line = this.buf.slice(0, nl2 + 1);
+          this.buf = this.buf.slice(nl2 + 1);
+          this.sol = true;
+          return line;
+        }
+        if (eof) {
+          this.fence = false;
+          const line = this.buf;
+          this.buf = "";
+          return line;
+        }
+        return "";
+      }
+      this.sol = false;
+    }
+    const nl = this.buf.indexOf("\n");
+    if (nl !== -1) {
+      const chunk2 = this.buf.slice(0, nl + 1);
+      this.buf = this.buf.slice(nl + 1);
+      this.sol = true;
+      return chunk2;
+    }
+    const chunk = this.buf;
+    this.buf = "";
+    return chunk;
+  }
+  /** At start of line: detect and consume line-start patterns, then transition to body. */
+  pumpSOL(eof) {
+    const b = this.buf;
+    if (b[0] === "\n") {
+      this.buf = b.slice(1);
+      return "\n";
+    }
+    if (b[0] === "`") {
+      if (b.length < 3 && !eof) return "";
+      if (b.startsWith("```")) {
+        const nl = b.indexOf("\n", 3);
+        if (nl !== -1) {
+          this.fence = true;
+          const line = b.slice(0, nl + 1);
+          this.buf = b.slice(nl + 1);
+          this.sol = true;
+          return line;
+        }
+        if (eof) {
+          this.buf = "";
+          return b;
+        }
+        return "";
+      }
+      this.sol = false;
+      return "";
+    }
+    if (b[0] === ">") {
+      this.sol = false;
+      return "";
+    }
+    if (b[0] === "#") {
+      let n = 0;
+      while (n < b.length && b[n] === "#") n++;
+      if (n === b.length && !eof) return "";
+      if (n >= 5 && n <= 6 && n < b.length && b[n] === " ") {
+        this.buf = b.slice(n + 1);
+        this.sol = false;
+        return "";
+      }
+      this.sol = false;
+      return "";
+    }
+    if (b[0] === " " || b[0] === "	") {
+      if (b.search(/[^ \t]/) === -1 && !eof) return "";
+      this.sol = false;
+      return "";
+    }
+    if (b[0] === "-" || b[0] === "*" || b[0] === "_") {
+      const ch = b[0];
+      let j = 0;
+      while (j < b.length && (b[j] === ch || b[j] === " ")) j++;
+      if (j === b.length && !eof) return "";
+      if (j === b.length || b[j] === "\n") {
+        let count = 0;
+        for (let k = 0; k < j; k++) if (b[k] === ch) count++;
+        if (count >= 3) {
+          if (j < b.length) {
+            this.buf = b.slice(j + 1);
+            this.sol = true;
+            return b.slice(0, j + 1);
+          }
+          this.buf = "";
+          return b;
+        }
+      }
+      this.sol = false;
+      return "";
+    }
+    this.sol = false;
+    return "";
+  }
+  /** Scan line body for inline pattern triggers; output safe chars eagerly. */
+  pumpBody(eof) {
+    let out = "";
+    let i = 0;
+    while (i < this.buf.length) {
+      const c = this.buf[i];
+      if (c === "\n") {
+        out += this.buf.slice(0, i + 1);
+        this.buf = this.buf.slice(i + 1);
+        this.sol = true;
+        return out;
+      }
+      if (c === "!" && i + 1 < this.buf.length && this.buf[i + 1] === "[") {
+        out += this.buf.slice(0, i);
+        this.buf = this.buf.slice(i + 2);
+        this.inl = { type: "image", acc: "" };
+        return out;
+      }
+      if (c === "~") {
+        i++;
+        continue;
+      }
+      if (c === "*") {
+        if (i + 2 < this.buf.length && this.buf[i + 1] === "*" && this.buf[i + 2] === "*") {
+          out += this.buf.slice(0, i);
+          this.buf = this.buf.slice(i + 3);
+          this.inl = { type: "bold3", acc: "" };
+          return out;
+        }
+        if (i + 1 < this.buf.length && this.buf[i + 1] === "*") {
+          i += 2;
+          continue;
+        }
+        if (i + 1 < this.buf.length && this.buf[i + 1] !== " " && this.buf[i + 1] !== "\n") {
+          out += this.buf.slice(0, i);
+          this.buf = this.buf.slice(i + 1);
+          this.inl = { type: "italic", acc: "" };
+          return out;
+        }
+        i++;
+        continue;
+      }
+      if (c === "_") {
+        if (i + 2 < this.buf.length && this.buf[i + 1] === "_" && this.buf[i + 2] === "_") {
+          out += this.buf.slice(0, i);
+          this.buf = this.buf.slice(i + 3);
+          this.inl = { type: "ubold3", acc: "" };
+          return out;
+        }
+        if (i + 1 < this.buf.length && this.buf[i + 1] === "_") {
+          i += 2;
+          continue;
+        }
+        if (i + 1 < this.buf.length && this.buf[i + 1] !== " " && this.buf[i + 1] !== "\n") {
+          out += this.buf.slice(0, i);
+          this.buf = this.buf.slice(i + 1);
+          this.inl = { type: "uitalic", acc: "" };
+          return out;
+        }
+        i++;
+        continue;
+      }
+      i++;
+    }
+    let hold = 0;
+    if (!eof) {
+      if (this.buf.endsWith("**")) hold = 2;
+      else if (this.buf.endsWith("__")) hold = 2;
+      else if (this.buf.endsWith("*")) hold = 1;
+      else if (this.buf.endsWith("_")) hold = 1;
+      else if (this.buf.endsWith("!")) hold = 1;
+    }
+    out += this.buf.slice(0, this.buf.length - hold);
+    this.buf = hold > 0 ? this.buf.slice(-hold) : "";
+    return out;
+  }
+  /** Accumulate inline content until closing marker is found. */
+  pumpInline(_eof) {
+    if (!this.inl) return "";
+    this.inl.acc += this.buf;
+    this.buf = "";
+    switch (this.inl.type) {
+      case "bold3": {
+        const idx = this.inl.acc.indexOf("***");
+        if (idx !== -1) {
+          const content = this.inl.acc.slice(0, idx);
+          this.buf = this.inl.acc.slice(idx + 3);
+          this.inl = null;
+          if (_StreamingMarkdownFilter.containsCJK(content)) return content;
+          return `***${content}***`;
+        }
+        return "";
+      }
+      case "ubold3": {
+        const idx = this.inl.acc.indexOf("___");
+        if (idx !== -1) {
+          const content = this.inl.acc.slice(0, idx);
+          this.buf = this.inl.acc.slice(idx + 3);
+          this.inl = null;
+          if (_StreamingMarkdownFilter.containsCJK(content)) return content;
+          return `___${content}___`;
+        }
+        return "";
+      }
+      case "italic": {
+        for (let j = 0; j < this.inl.acc.length; j++) {
+          if (this.inl.acc[j] === "\n") {
+            const r = "*" + this.inl.acc.slice(0, j + 1);
+            this.buf = this.inl.acc.slice(j + 1);
+            this.inl = null;
+            this.sol = true;
+            return r;
+          }
+          if (this.inl.acc[j] === "*") {
+            if (j + 1 < this.inl.acc.length && this.inl.acc[j + 1] === "*") {
+              j++;
+              continue;
+            }
+            const content = this.inl.acc.slice(0, j);
+            this.buf = this.inl.acc.slice(j + 1);
+            this.inl = null;
+            if (_StreamingMarkdownFilter.containsCJK(content)) return content;
+            return `*${content}*`;
+          }
+        }
+        return "";
+      }
+      case "uitalic": {
+        for (let j = 0; j < this.inl.acc.length; j++) {
+          if (this.inl.acc[j] === "\n") {
+            const r = "_" + this.inl.acc.slice(0, j + 1);
+            this.buf = this.inl.acc.slice(j + 1);
+            this.inl = null;
+            this.sol = true;
+            return r;
+          }
+          if (this.inl.acc[j] === "_") {
+            if (j + 1 < this.inl.acc.length && this.inl.acc[j + 1] === "_") {
+              j++;
+              continue;
+            }
+            const content = this.inl.acc.slice(0, j);
+            this.buf = this.inl.acc.slice(j + 1);
+            this.inl = null;
+            if (_StreamingMarkdownFilter.containsCJK(content)) return content;
+            return `_${content}_`;
+          }
+        }
+        return "";
+      }
+      case "image": {
+        const cb = this.inl.acc.indexOf("]");
+        if (cb === -1) return "";
+        if (cb + 1 >= this.inl.acc.length) return "";
+        if (this.inl.acc[cb + 1] !== "(") {
+          const r = "![" + this.inl.acc.slice(0, cb + 1);
+          this.buf = this.inl.acc.slice(cb + 1);
+          this.inl = null;
+          return r;
+        }
+        const cp = this.inl.acc.indexOf(")", cb + 2);
+        if (cp !== -1) {
+          this.buf = this.inl.acc.slice(cp + 1);
+          this.inl = null;
+          return "";
+        }
+        return "";
+      }
+    }
+    return "";
+  }
+  static containsCJK(text) {
+    return /[\u2E80-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF]/.test(text);
+  }
+};
+function filterMarkdownForWeixin(text) {
+  const filter = new StreamingMarkdownFilter();
+  return filter.feed(text) + filter.flush();
+}
+
 // src/conversations.ts
+function toolProgressSummary(name2, argumentsJson) {
+  if (name2 === "bash" && argumentsJson.trim()) {
+    try {
+      const parsed = JSON.parse(argumentsJson);
+      if (typeof parsed === "object" && parsed !== null) {
+        const command = parsed.command;
+        if (typeof command === "string" && command.trim()) {
+          return `${name2}\uFF08${truncateUtf8(command.trim(), 80, "\u2026")}\uFF09`;
+        }
+      }
+    } catch {
+    }
+  }
+  return name2;
+}
 var ConversationManager = class {
   constructor(ctx, config, accountId) {
     this.ctx = ctx;
@@ -439,6 +773,43 @@ var ConversationManager = class {
       (request) => this.approvals.request(id, request, sendPrompt),
       { prepend: true }
     );
+    const live = { acked: false, lastToolAt: 0, toolNotes: 0, lastTool: "" };
+    const sendLive = (text) => {
+      const to = message.from_user_id?.trim();
+      if (!to) return;
+      const bounded = truncateUtf8(filterMarkdownForWeixin(text), this.config.maxReplyBytes);
+      if (!bounded) return;
+      api.sendText(to, bounded, message.context_token).catch(() => {
+      });
+    };
+    const stopLive = this.config.liveProgress ? agent.ctx.on("session/event", (subject, event) => {
+      if (subject !== agent.session) return;
+      try {
+        if (event.type === "turn/start" && !live.acked) {
+          live.acked = true;
+          sendLive("\u23F3 \u5DF2\u6536\u5230\uFF0C\u5F00\u59CB\u5904\u7406\u2026");
+        } else if (event.type === "assistant/message") {
+          const content2 = event.data.message.content;
+          if (content2.some((block) => block.type === "tool-call")) {
+            const texts = [];
+            for (const block of content2) {
+              if (block.type === "text" && block.text.trim()) texts.push(block.text.trim());
+            }
+            if (texts.length > 0) sendLive(texts.join("\n\n"));
+          }
+        } else if (event.type === "tool/call") {
+          const now = Date.now();
+          if (live.toolNotes < 5 && now - live.lastToolAt >= 8e3 && event.data.name !== live.lastTool) {
+            live.toolNotes += 1;
+            live.lastToolAt = now;
+            live.lastTool = event.data.name;
+            sendLive(`\u{1F504} \u6B63\u5728\u6267\u884C\uFF1A${toolProgressSummary(event.data.name, event.data.arguments)} \u2026`);
+          }
+        }
+      } catch (error) {
+        this.ctx.logger?.warn?.("Weixin live progress failed: %s", String(error));
+      }
+    }) : void 0;
     try {
       agent.followup(userMessage);
       try {
@@ -449,6 +820,7 @@ var ConversationManager = class {
       }
       return this.collectReply(agent, agent.session.events.slice(start), userMessage.id);
     } finally {
+      stopLive?.();
       stopApprovalAnswerer();
     }
   }
@@ -1105,325 +1477,6 @@ function throwIfAborted(signal) {
   throw new Error(typeof signal.reason === "string" ? signal.reason : "\u5FAE\u4FE1\u626B\u7801\u767B\u5F55\u5DF2\u53D6\u6D88");
 }
 
-// src/markdown-filter.ts
-var StreamingMarkdownFilter = class _StreamingMarkdownFilter {
-  buf = "";
-  fence = false;
-  sol = true;
-  inl = null;
-  feed(delta) {
-    this.buf += delta;
-    return this.pump(false);
-  }
-  flush() {
-    return this.pump(true);
-  }
-  pump(eof) {
-    let out = "";
-    while (this.buf) {
-      const sLen = this.buf.length;
-      const sSol = this.sol;
-      const sFence = this.fence;
-      const sInl = this.inl;
-      if (this.fence) out += this.pumpFence(eof);
-      else if (this.inl) out += this.pumpInline(eof);
-      else if (this.sol) out += this.pumpSOL(eof);
-      else out += this.pumpBody(eof);
-      if (this.buf.length === sLen && this.sol === sSol && this.fence === sFence && this.inl === sInl) break;
-    }
-    if (eof && this.inl) {
-      const markers = { image: "![", bold3: "***", italic: "*", ubold3: "___", uitalic: "_" };
-      out += (markers[this.inl.type] ?? "") + this.inl.acc;
-      this.inl = null;
-    }
-    return out;
-  }
-  /** Inside a code fence: pass content and markers through verbatim. */
-  pumpFence(eof) {
-    if (this.sol) {
-      if (this.buf.length < 3 && !eof) return "";
-      if (this.buf.startsWith("```")) {
-        const nl2 = this.buf.indexOf("\n", 3);
-        if (nl2 !== -1) {
-          this.fence = false;
-          const line = this.buf.slice(0, nl2 + 1);
-          this.buf = this.buf.slice(nl2 + 1);
-          this.sol = true;
-          return line;
-        }
-        if (eof) {
-          this.fence = false;
-          const line = this.buf;
-          this.buf = "";
-          return line;
-        }
-        return "";
-      }
-      this.sol = false;
-    }
-    const nl = this.buf.indexOf("\n");
-    if (nl !== -1) {
-      const chunk2 = this.buf.slice(0, nl + 1);
-      this.buf = this.buf.slice(nl + 1);
-      this.sol = true;
-      return chunk2;
-    }
-    const chunk = this.buf;
-    this.buf = "";
-    return chunk;
-  }
-  /** At start of line: detect and consume line-start patterns, then transition to body. */
-  pumpSOL(eof) {
-    const b = this.buf;
-    if (b[0] === "\n") {
-      this.buf = b.slice(1);
-      return "\n";
-    }
-    if (b[0] === "`") {
-      if (b.length < 3 && !eof) return "";
-      if (b.startsWith("```")) {
-        const nl = b.indexOf("\n", 3);
-        if (nl !== -1) {
-          this.fence = true;
-          const line = b.slice(0, nl + 1);
-          this.buf = b.slice(nl + 1);
-          this.sol = true;
-          return line;
-        }
-        if (eof) {
-          this.buf = "";
-          return b;
-        }
-        return "";
-      }
-      this.sol = false;
-      return "";
-    }
-    if (b[0] === ">") {
-      this.sol = false;
-      return "";
-    }
-    if (b[0] === "#") {
-      let n = 0;
-      while (n < b.length && b[n] === "#") n++;
-      if (n === b.length && !eof) return "";
-      if (n >= 5 && n <= 6 && n < b.length && b[n] === " ") {
-        this.buf = b.slice(n + 1);
-        this.sol = false;
-        return "";
-      }
-      this.sol = false;
-      return "";
-    }
-    if (b[0] === " " || b[0] === "	") {
-      if (b.search(/[^ \t]/) === -1 && !eof) return "";
-      this.sol = false;
-      return "";
-    }
-    if (b[0] === "-" || b[0] === "*" || b[0] === "_") {
-      const ch = b[0];
-      let j = 0;
-      while (j < b.length && (b[j] === ch || b[j] === " ")) j++;
-      if (j === b.length && !eof) return "";
-      if (j === b.length || b[j] === "\n") {
-        let count = 0;
-        for (let k = 0; k < j; k++) if (b[k] === ch) count++;
-        if (count >= 3) {
-          if (j < b.length) {
-            this.buf = b.slice(j + 1);
-            this.sol = true;
-            return b.slice(0, j + 1);
-          }
-          this.buf = "";
-          return b;
-        }
-      }
-      this.sol = false;
-      return "";
-    }
-    this.sol = false;
-    return "";
-  }
-  /** Scan line body for inline pattern triggers; output safe chars eagerly. */
-  pumpBody(eof) {
-    let out = "";
-    let i = 0;
-    while (i < this.buf.length) {
-      const c = this.buf[i];
-      if (c === "\n") {
-        out += this.buf.slice(0, i + 1);
-        this.buf = this.buf.slice(i + 1);
-        this.sol = true;
-        return out;
-      }
-      if (c === "!" && i + 1 < this.buf.length && this.buf[i + 1] === "[") {
-        out += this.buf.slice(0, i);
-        this.buf = this.buf.slice(i + 2);
-        this.inl = { type: "image", acc: "" };
-        return out;
-      }
-      if (c === "~") {
-        i++;
-        continue;
-      }
-      if (c === "*") {
-        if (i + 2 < this.buf.length && this.buf[i + 1] === "*" && this.buf[i + 2] === "*") {
-          out += this.buf.slice(0, i);
-          this.buf = this.buf.slice(i + 3);
-          this.inl = { type: "bold3", acc: "" };
-          return out;
-        }
-        if (i + 1 < this.buf.length && this.buf[i + 1] === "*") {
-          i += 2;
-          continue;
-        }
-        if (i + 1 < this.buf.length && this.buf[i + 1] !== " " && this.buf[i + 1] !== "\n") {
-          out += this.buf.slice(0, i);
-          this.buf = this.buf.slice(i + 1);
-          this.inl = { type: "italic", acc: "" };
-          return out;
-        }
-        i++;
-        continue;
-      }
-      if (c === "_") {
-        if (i + 2 < this.buf.length && this.buf[i + 1] === "_" && this.buf[i + 2] === "_") {
-          out += this.buf.slice(0, i);
-          this.buf = this.buf.slice(i + 3);
-          this.inl = { type: "ubold3", acc: "" };
-          return out;
-        }
-        if (i + 1 < this.buf.length && this.buf[i + 1] === "_") {
-          i += 2;
-          continue;
-        }
-        if (i + 1 < this.buf.length && this.buf[i + 1] !== " " && this.buf[i + 1] !== "\n") {
-          out += this.buf.slice(0, i);
-          this.buf = this.buf.slice(i + 1);
-          this.inl = { type: "uitalic", acc: "" };
-          return out;
-        }
-        i++;
-        continue;
-      }
-      i++;
-    }
-    let hold = 0;
-    if (!eof) {
-      if (this.buf.endsWith("**")) hold = 2;
-      else if (this.buf.endsWith("__")) hold = 2;
-      else if (this.buf.endsWith("*")) hold = 1;
-      else if (this.buf.endsWith("_")) hold = 1;
-      else if (this.buf.endsWith("!")) hold = 1;
-    }
-    out += this.buf.slice(0, this.buf.length - hold);
-    this.buf = hold > 0 ? this.buf.slice(-hold) : "";
-    return out;
-  }
-  /** Accumulate inline content until closing marker is found. */
-  pumpInline(_eof) {
-    if (!this.inl) return "";
-    this.inl.acc += this.buf;
-    this.buf = "";
-    switch (this.inl.type) {
-      case "bold3": {
-        const idx = this.inl.acc.indexOf("***");
-        if (idx !== -1) {
-          const content = this.inl.acc.slice(0, idx);
-          this.buf = this.inl.acc.slice(idx + 3);
-          this.inl = null;
-          if (_StreamingMarkdownFilter.containsCJK(content)) return content;
-          return `***${content}***`;
-        }
-        return "";
-      }
-      case "ubold3": {
-        const idx = this.inl.acc.indexOf("___");
-        if (idx !== -1) {
-          const content = this.inl.acc.slice(0, idx);
-          this.buf = this.inl.acc.slice(idx + 3);
-          this.inl = null;
-          if (_StreamingMarkdownFilter.containsCJK(content)) return content;
-          return `___${content}___`;
-        }
-        return "";
-      }
-      case "italic": {
-        for (let j = 0; j < this.inl.acc.length; j++) {
-          if (this.inl.acc[j] === "\n") {
-            const r = "*" + this.inl.acc.slice(0, j + 1);
-            this.buf = this.inl.acc.slice(j + 1);
-            this.inl = null;
-            this.sol = true;
-            return r;
-          }
-          if (this.inl.acc[j] === "*") {
-            if (j + 1 < this.inl.acc.length && this.inl.acc[j + 1] === "*") {
-              j++;
-              continue;
-            }
-            const content = this.inl.acc.slice(0, j);
-            this.buf = this.inl.acc.slice(j + 1);
-            this.inl = null;
-            if (_StreamingMarkdownFilter.containsCJK(content)) return content;
-            return `*${content}*`;
-          }
-        }
-        return "";
-      }
-      case "uitalic": {
-        for (let j = 0; j < this.inl.acc.length; j++) {
-          if (this.inl.acc[j] === "\n") {
-            const r = "_" + this.inl.acc.slice(0, j + 1);
-            this.buf = this.inl.acc.slice(j + 1);
-            this.inl = null;
-            this.sol = true;
-            return r;
-          }
-          if (this.inl.acc[j] === "_") {
-            if (j + 1 < this.inl.acc.length && this.inl.acc[j + 1] === "_") {
-              j++;
-              continue;
-            }
-            const content = this.inl.acc.slice(0, j);
-            this.buf = this.inl.acc.slice(j + 1);
-            this.inl = null;
-            if (_StreamingMarkdownFilter.containsCJK(content)) return content;
-            return `_${content}_`;
-          }
-        }
-        return "";
-      }
-      case "image": {
-        const cb = this.inl.acc.indexOf("]");
-        if (cb === -1) return "";
-        if (cb + 1 >= this.inl.acc.length) return "";
-        if (this.inl.acc[cb + 1] !== "(") {
-          const r = "![" + this.inl.acc.slice(0, cb + 1);
-          this.buf = this.inl.acc.slice(cb + 1);
-          this.inl = null;
-          return r;
-        }
-        const cp = this.inl.acc.indexOf(")", cb + 2);
-        if (cp !== -1) {
-          this.buf = this.inl.acc.slice(cp + 1);
-          this.inl = null;
-          return "";
-        }
-        return "";
-      }
-    }
-    return "";
-  }
-  static containsCJK(text) {
-    return /[\u2E80-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF]/.test(text);
-  }
-};
-function filterMarkdownForWeixin(text) {
-  const filter = new StreamingMarkdownFilter();
-  return filter.feed(text) + filter.flush();
-}
-
 // src/state.ts
 import { chmod, mkdir, open, readFile, rename, unlink } from "fs/promises";
 import { dirname } from "path";
@@ -1978,6 +2031,7 @@ var Config = z.object({
   autoLogin: z.boolean().default(false),
   accessPolicy: z.union(["open", "allowlist", "disabled"]).default("open"),
   allowFrom: z.array(z.string()).default([]),
+  liveProgress: z.boolean().default(true),
   imageInputMode: z.union(["auto", "always", "never"]).default("auto"),
   responseTimeoutMs: z.number().step(1).min(1).default(3e5),
   approvalTimeoutMs: z.number().step(1).min(1e3).default(24e4),

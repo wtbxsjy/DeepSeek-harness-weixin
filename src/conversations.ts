@@ -5,7 +5,7 @@ import { resolveSessionPreset } from '@deepseek-ai/dsh-agent-presets'
 import { parseCommand } from '@deepseek-ai/dsh-commands'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-permission-presets'
-import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import {
   WeixinApprovalRegistry,
@@ -14,9 +14,28 @@ import {
 } from './approvals.js'
 import type { Config } from './config.js'
 import { inboundContent } from './inbound.js'
+import { filterMarkdownForWeixin } from './markdown-filter.js'
 import type { WeixinApiPort } from './protocol.js'
 import type { WeixinMessage } from './types.js'
-import { sessionIdFor, withTimeout } from './util.js'
+import { sessionIdFor, truncateUtf8, withTimeout } from './util.js'
+
+/** 工具进度摘要：bash 等带 command 参数的工具展示命令片段，其余只展示工具名。 */
+function toolProgressSummary(name: string, argumentsJson: string): string {
+  if (name === 'bash' && argumentsJson.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(argumentsJson)
+      if (typeof parsed === 'object' && parsed !== null) {
+        const command = (parsed as { command?: unknown }).command
+        if (typeof command === 'string' && command.trim()) {
+          return `${name}（${truncateUtf8(command.trim(), 80, '…')}）`
+        }
+      }
+    } catch {
+      // 参数非 JSON 时回退为仅展示工具名
+    }
+  }
+  return name
+}
 
 /** Completed response from one Weixin-triggered Harness turn. */
 export interface ConversationReply {
@@ -165,6 +184,45 @@ export class ConversationManager {
       request => this.approvals.request(id, request, sendPrompt),
       { prepend: true },
     )
+    // ── 渐进式回复（live progress）────────────────────────────────────────
+    // 实时转发到微信：轮次开始提示、含工具调用的中间文本、限频的工具执行进度。
+    // 最终纯文本答案仍由 collectReply 在轮次结束时发送，避免与实时转发重复。
+    const live = { acked: false, lastToolAt: 0, toolNotes: 0, lastTool: '' }
+    const sendLive = (text: string): void => {
+      const to = message.from_user_id?.trim()
+      if (!to) return
+      const bounded = truncateUtf8(filterMarkdownForWeixin(text), this.config.maxReplyBytes)
+      if (!bounded) return
+      api.sendText(to, bounded, message.context_token).catch(() => { /* 实时进度为尽力而为；最终答案仍走重试发送 */ })
+    }
+    const stopLive = this.config.liveProgress ? agent.ctx.on('session/event', (subject: Session, event: SessionEvent) => {
+      if (subject !== agent.session) return
+      try {
+        if (event.type === 'turn/start' && !live.acked) {
+          live.acked = true
+          sendLive('⏳ 已收到，开始处理…')
+        } else if (event.type === 'assistant/message') {
+          const content = event.data.message.content
+          if (content.some(block => block.type === 'tool-call')) {
+            const texts: string[] = []
+            for (const block of content) {
+              if (block.type === 'text' && block.text.trim()) texts.push(block.text.trim())
+            }
+            if (texts.length > 0) sendLive(texts.join('\n\n'))
+          }
+        } else if (event.type === 'tool/call') {
+          const now = Date.now()
+          if (live.toolNotes < 5 && now - live.lastToolAt >= 8_000 && event.data.name !== live.lastTool) {
+            live.toolNotes += 1
+            live.lastToolAt = now
+            live.lastTool = event.data.name
+            sendLive(`🔄 正在执行：${toolProgressSummary(event.data.name, event.data.arguments)} …`)
+          }
+        }
+      } catch (error) {
+        this.ctx.logger?.warn?.('Weixin live progress failed: %s', String(error))
+      }
+    }) : undefined
     try {
       agent.followup(userMessage)
       try {
@@ -175,6 +233,7 @@ export class ConversationManager {
       }
       return this.collectReply(agent, agent.session.events.slice(start), userMessage.id)
     } finally {
+      stopLive?.()
       stopApprovalAnswerer()
     }
   }

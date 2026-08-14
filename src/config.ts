@@ -17,6 +17,8 @@ export interface Config {
   autoLogin: boolean
   accessPolicy: AccessMode
   allowFrom: string[]
+  /** 渐进式回复：实时转发开始提示、中间内容与工具进度（最终答案仍完整推送）。默认开启。 */
+  liveProgress: boolean
   imageInputMode: ImageInputMode
   responseTimeoutMs: number
   approvalTimeoutMs: number
@@ -48,6 +50,7 @@ export const Config: z<Config> = z.object({
   autoLogin: z.boolean().default(false),
   accessPolicy: z.union(['open', 'allowlist', 'disabled']).default('open'),
   allowFrom: z.array(z.string()).default([]),
+  liveProgress: z.boolean().default(true),
   imageInputMode: z.union(['auto', 'always', 'never']).default('auto'),
   responseTimeoutMs: z.number().step(1).min(1).default(300_000),
   approvalTimeoutMs: z.number().step(1).min(1_000).default(240_000),

@@ -20,6 +20,8 @@ interface Config {
     autoLogin: boolean;
     accessPolicy: AccessMode;
     allowFrom: string[];
+    /** 渐进式回复：实时转发开始提示、中间内容与工具进度（最终答案仍完整推送）。默认开启。 */
+    liveProgress: boolean;
     imageInputMode: ImageInputMode;
     responseTimeoutMs: number;
     approvalTimeoutMs: number;
