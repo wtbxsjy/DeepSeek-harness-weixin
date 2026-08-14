@@ -318,6 +318,7 @@ function startsWith(data, prefix) {
   return prefix.every((byte, index) => data[index] === byte);
 }
 
+<<<<<<< HEAD
 // src/outbound-files.ts
 import { open as open2, realpath as realpath2, stat } from "fs/promises";
 import { basename as basename2, isAbsolute, relative as relative2, resolve as resolve2 } from "path";
@@ -830,6 +831,8 @@ var ConversationManager = class {
   }
 };
 
+=======
+>>>>>>> 1160788 (feat: live progress replies over Weixin)
 // src/markdown-filter.ts
 var StreamingMarkdownFilter = class _StreamingMarkdownFilter {
   buf = "";
@@ -1148,6 +1151,425 @@ function filterMarkdownForWeixin(text) {
   const filter = new StreamingMarkdownFilter();
   return filter.feed(text) + filter.flush();
 }
+
+// src/conversations.ts
+function toolProgressSummary(name2, argumentsJson) {
+  if (name2 === "bash" && argumentsJson.trim()) {
+    try {
+      const parsed = JSON.parse(argumentsJson);
+      if (typeof parsed === "object" && parsed !== null) {
+        const command = parsed.command;
+        if (typeof command === "string" && command.trim()) {
+          return `${name2}\uFF08${truncateUtf8(command.trim(), 80, "\u2026")}\uFF09`;
+        }
+      }
+    } catch {
+    }
+  }
+  return name2;
+}
+var ConversationManager = class {
+  constructor(ctx, config, accountId) {
+    this.ctx = ctx;
+    this.config = config;
+    this.accountId = accountId;
+    this.approvals = new WeixinApprovalRegistry(config.approvalTimeoutMs);
+  }
+  ctx;
+  config;
+  accountId;
+  bindings = /* @__PURE__ */ new Map();
+  creations = /* @__PURE__ */ new Map();
+  queues = /* @__PURE__ */ new Map();
+  activeIds = /* @__PURE__ */ new Map();
+  rotations = /* @__PURE__ */ new Map();
+  approvals;
+  persistedIds = /* @__PURE__ */ new Set();
+  /** Snapshot persisted identities once before accepting traffic. */
+  async initialize() {
+    if (this.config.permissionPreset !== void 0) {
+      this.ctx.permissionPresets.resolve(this.config.permissionPreset);
+    }
+    const headers = await this.ctx.sessionPersistence.list();
+    this.persistedIds = new Set(headers.map((header) => String(header.id)));
+  }
+  /** Process one inbound message after earlier work for the same Weixin user. */
+  process(message, api, sendApprovalPrompt) {
+    const baseId = sessionIdFor(this.accountId, message);
+    const rotation = this.rotations.get(baseId) ?? Promise.resolve();
+    return rotation.catch(() => void 0).then(() => {
+      const id = this.activeIdFor(baseId);
+      return this.enqueue(id, () => this.processNow(id, message, api, sendApprovalPrompt));
+    });
+  }
+  /** Execute a registered Harness slash command without sending it to the model. */
+  executeCommand(message, line, api, sendApprovalPrompt) {
+    const baseId = sessionIdFor(this.accountId, message);
+    const rotation = this.rotations.get(baseId) ?? Promise.resolve();
+    return rotation.catch(() => void 0).then(() => {
+      const id = this.activeIdFor(baseId);
+      return this.enqueue(id, () => this.executeCommandNow(id, message, line, api, sendApprovalPrompt));
+    });
+  }
+  /** Rotate one Weixin conversation to a fresh persistent Agent session. */
+  startNewConversation(message) {
+    const baseId = sessionIdFor(this.accountId, message);
+    const previous = this.rotations.get(baseId) ?? Promise.resolve();
+    const current = previous.catch(() => void 0).then(() => this.rotateConversation(baseId));
+    const tracked = current.then(() => void 0, () => void 0).finally(() => {
+      if (this.rotations.get(baseId) === tracked) this.rotations.delete(baseId);
+    });
+    this.rotations.set(baseId, tracked);
+    return current;
+  }
+  enqueue(id, operation) {
+    const previous = this.queues.get(id) ?? Promise.resolve();
+    const current = previous.catch(() => void 0).then(operation);
+    const tracked = current.then(() => void 0, () => void 0).finally(() => {
+      if (this.queues.get(id) === tracked) this.queues.delete(id);
+    });
+    this.queues.set(id, tracked);
+    return current;
+  }
+  /** Cancel active work for one Weixin user. */
+  cancel(message) {
+    const id = this.activeIdFor(sessionIdFor(this.accountId, message));
+    const approvalCancelled = this.approvals.cancelConversation(id);
+    const agent = this.bindings.get(id)?.agent ?? this.ctx.agents.get(SessionId(id));
+    if (agent === void 0 || agent.status === "idle") return approvalCancelled;
+    agent.cancel({ kind: "user" });
+    return true;
+  }
+  /** Resolve a pending approval from the same Weixin conversation. */
+  decideApproval(message, command) {
+    return this.approvals.decide(this.activeIdFor(sessionIdFor(this.accountId, message)), command);
+  }
+  /** Close pending approval answerers before the bridge waits for in-flight messages. */
+  cancelPendingApprovals() {
+    this.approvals.cancelAll();
+  }
+  /** Dispose every bridge-owned Agent after queued work settles. */
+  async dispose() {
+    this.approvals.cancelAll();
+    await Promise.allSettled(this.rotations.values());
+    await Promise.allSettled(this.queues.values());
+    await Promise.allSettled([...this.bindings.values()].map((binding) => binding.release()));
+    this.bindings.clear();
+  }
+  async processNow(id, message, api, sendApprovalPrompt) {
+    const binding = await this.getOrCreate(id);
+    const agent = binding.agent;
+    const content = await inboundContent(this.ctx, this.config, api, message, await this.includeImages(agent));
+    await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness conversation availability");
+    const start = agent.session.events.length;
+    const userMessage = createUserMessage({ content, source: { kind: "user" } });
+    const sendPrompt = sendApprovalPrompt ?? ((text) => {
+      const to = message.from_user_id?.trim();
+      if (!to) return Promise.reject(new Error("Weixin approval has no target user"));
+      return api.sendText(to, text, message.context_token);
+    });
+    const stopApprovalAnswerer = agent.ctx.on(
+      "approval/request",
+      (request) => this.approvals.request(id, request, sendPrompt),
+      { prepend: true }
+    );
+    const live = { acked: false, lastToolAt: 0, toolNotes: 0, lastTool: "" };
+    const sendLive = (text) => {
+      const to = message.from_user_id?.trim();
+      if (!to) return;
+      const bounded = truncateUtf8(filterMarkdownForWeixin(text), this.config.maxReplyBytes);
+      if (!bounded) return;
+      api.sendText(to, bounded, message.context_token).catch(() => {
+      });
+    };
+    const stopLive = this.config.liveProgress ? agent.ctx.on("session/event", (subject, event) => {
+      if (subject !== agent.session) return;
+      try {
+        if (event.type === "turn/start" && !live.acked) {
+          live.acked = true;
+          sendLive("\u23F3 \u5DF2\u6536\u5230\uFF0C\u5F00\u59CB\u5904\u7406\u2026");
+        } else if (event.type === "assistant/message") {
+          const content2 = event.data.message.content;
+          if (content2.some((block) => block.type === "tool-call")) {
+            const texts = [];
+            for (const block of content2) {
+              if (block.type === "text" && block.text.trim()) texts.push(block.text.trim());
+            }
+            if (texts.length > 0) sendLive(texts.join("\n\n"));
+          }
+        } else if (event.type === "tool/call") {
+          const now = Date.now();
+          if (live.toolNotes < 5 && now - live.lastToolAt >= 8e3 && event.data.name !== live.lastTool) {
+            live.toolNotes += 1;
+            live.lastToolAt = now;
+            live.lastTool = event.data.name;
+            sendLive(`\u{1F504} \u6B63\u5728\u6267\u884C\uFF1A${toolProgressSummary(event.data.name, event.data.arguments)} \u2026`);
+          }
+        }
+      } catch (error) {
+        this.ctx.logger?.warn?.("Weixin live progress failed: %s", String(error));
+      }
+    }) : void 0;
+    try {
+      agent.followup(userMessage);
+      try {
+        await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness response");
+      } catch (error) {
+        agent.cancel({ kind: "user" });
+        throw error;
+      }
+      return this.collectReply(agent, agent.session.events.slice(start), userMessage.id);
+    } finally {
+      stopLive?.();
+      stopApprovalAnswerer();
+    }
+  }
+  async executeCommandNow(id, message, line, api, sendApprovalPrompt) {
+    const binding = await this.getOrCreate(id);
+    const agent = binding.agent;
+    await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness command availability");
+    const parsed = parseCommand(line);
+    if (parsed === void 0) {
+      return { kind: "unknown", available: this.ctx.commands.list(agent).map((command) => `/${command.name}`) };
+    }
+    const start = agent.session.events.length;
+    const sendPrompt = sendApprovalPrompt ?? ((text) => {
+      const to = message.from_user_id?.trim();
+      if (!to) return Promise.reject(new Error("Weixin approval has no target user"));
+      return api.sendText(to, text, message.context_token);
+    });
+    const stopApprovalAnswerer = agent.ctx.on(
+      "approval/request",
+      (request) => this.approvals.request(id, request, sendPrompt),
+      { prepend: true }
+    );
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new Error(`DeepSeek Harness command timed out after ${this.config.responseTimeoutMs}ms`));
+    }, this.config.responseTimeoutMs);
+    try {
+      const execution = await this.ctx.commands.execute(agent, line, controller.signal);
+      if (execution === void 0) {
+        return { kind: "unknown", available: this.ctx.commands.list(agent).map((command) => `/${command.name}`) };
+      }
+      clearTimeout(timer);
+      try {
+        await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness command response");
+      } catch (error) {
+        agent.cancel({ kind: "user" });
+        throw error;
+      }
+      const generated = await this.collectLatestReply(agent, agent.session.events.slice(start));
+      const resultText = execution.result.kind === "error" ? `\u547D\u4EE4\u6267\u884C\u5931\u8D25\uFF1A${execution.result.text}` : execution.result.text?.trim() || `\u547D\u4EE4 /${parsed.name} \u5DF2\u6267\u884C\u3002`;
+      return {
+        kind: "handled",
+        reply: generated === void 0 ? { text: resultText, images: [] } : {
+          text: [resultText, generated.text].filter(Boolean).join("\n\n"),
+          images: generated.images
+        }
+      };
+    } finally {
+      clearTimeout(timer);
+      stopApprovalAnswerer();
+    }
+  }
+  async rotateConversation(baseId) {
+    const currentId = this.activeIdFor(baseId);
+    this.approvals.cancelConversation(currentId);
+    const agent = this.bindings.get(currentId)?.agent ?? this.ctx.agents.get(SessionId(currentId));
+    if (agent !== void 0 && agent.status !== "idle") agent.cancel({ kind: "user" });
+    const queued = this.queues.get(currentId);
+    if (queued !== void 0) await queued;
+    if (agent !== void 0) {
+      await withTimeout(agent.whenIdle(), this.config.responseTimeoutMs, "DeepSeek Harness session reset");
+    }
+    const binding = this.bindings.get(currentId);
+    if (binding !== void 0) {
+      this.bindings.delete(currentId);
+      await binding.release();
+    }
+    const nextId = this.nextSessionId(baseId);
+    this.activeIds.set(baseId, nextId);
+    try {
+      await this.getOrCreate(nextId);
+    } catch (error) {
+      this.activeIds.set(baseId, currentId);
+      throw error;
+    }
+  }
+  activeIdFor(baseId) {
+    const cached = this.activeIds.get(baseId);
+    if (cached !== void 0) return cached;
+    let active = baseId;
+    let generation = 0;
+    for (const id of this.persistedIds) {
+      const candidate = this.sessionGeneration(baseId, id);
+      if (candidate === void 0 || candidate <= generation) continue;
+      generation = candidate;
+      active = id;
+    }
+    this.activeIds.set(baseId, active);
+    return active;
+  }
+  nextSessionId(baseId) {
+    let generation = this.sessionGeneration(baseId, this.activeIdFor(baseId)) ?? 0;
+    for (const id of this.persistedIds) {
+      generation = Math.max(generation, this.sessionGeneration(baseId, id) ?? 0);
+    }
+    return `${baseId}-new-${generation + 1}`;
+  }
+  sessionGeneration(baseId, id) {
+    if (id === baseId) return 0;
+    const prefix = `${baseId}-new-`;
+    if (!id.startsWith(prefix)) return void 0;
+    const generation = Number(id.slice(prefix.length));
+    return Number.isSafeInteger(generation) && generation > 0 ? generation : void 0;
+  }
+  async includeImages(agent) {
+    if (this.config.imageInputMode === "always") return true;
+    if (this.config.imageInputMode === "never") return false;
+    const { provider, model } = agent.options;
+    if (provider === void 0 || model === void 0) return false;
+    const info = await this.ctx.llm.resolveModelInfo(provider, model);
+    return info.inputModalities?.includes("image") ?? false;
+  }
+  async getOrCreate(id) {
+    const sessionId = SessionId(id);
+    const existing = this.bindings.get(id);
+    if (existing !== void 0 && this.ctx.agents.get(sessionId) === existing.agent) return existing;
+    if (existing !== void 0) {
+      this.bindings.delete(id);
+      await existing.release();
+    }
+    const pending = this.creations.get(id);
+    if (pending !== void 0) return pending;
+    const creation = this.createOrResume(id).finally(() => this.creations.delete(id));
+    this.creations.set(id, creation);
+    const binding = await creation;
+    this.bindings.set(id, binding);
+    return binding;
+  }
+  async createOrResume(id) {
+    const sessionId = SessionId(id);
+    const live = this.ctx.agents.get(sessionId);
+    if (live !== void 0) return this.borrowAgent(live);
+    const current = this.ctx.agentDefaultModel.currentSelection();
+    const agentOptions = { provider: current.provider, model: current.model };
+    if (this.persistedIds.has(id)) {
+      const inspected = await this.ctx.sessionPersistence.inspect(sessionId);
+      const agentPreset2 = resolveSessionPreset({
+        header: inspected.meta,
+        events: inspected.events
+      }) ?? this.resolveAgentPreset();
+      try {
+        return this.ownAgent(await this.ctx.agents.resume({
+          resumeSessionId: sessionId,
+          agentOptions,
+          setup: (agentCtx) => this.setupAgent(agentCtx, agentPreset2)
+        }));
+      } catch (error) {
+        const raced = this.ctx.agents.get(sessionId);
+        if (raced !== void 0) return this.borrowAgent(raced);
+        throw error;
+      }
+    }
+    const agentPreset = this.resolveAgentPreset();
+    let handle;
+    try {
+      handle = await this.ctx.agents.create({
+        sessionId,
+        meta: { cwd: this.config.cwd, agentPreset },
+        agentOptions,
+        setup: (agentCtx) => this.setupAgent(agentCtx, agentPreset, this.config.permissionPreset)
+      });
+    } catch (error) {
+      const raced = this.ctx.agents.get(sessionId);
+      if (raced !== void 0) return this.borrowAgent(raced);
+      throw error;
+    }
+    this.persistedIds.add(id);
+    handle.agent.inject(createUserMessage({
+      content: [{ type: "text", text: this.config.systemPrompt }],
+      source: { kind: "plugin", plugin: "deepseek-harness-weixin", form: "instructions" }
+    }));
+    return this.ownAgent(handle);
+  }
+  ownAgent(handle) {
+    return { agent: handle.agent, release: () => handle.dispose() };
+  }
+  borrowAgent(agent) {
+    return { agent, release: () => Promise.resolve() };
+  }
+  resolveAgentPreset() {
+    return this.config.agentPreset ?? this.ctx.agentPresets.defaultId;
+  }
+  async setupAgent(agentCtx, agentPreset, permissionPreset) {
+    await this.ctx.agentPresets.mount(agentCtx, agentPreset);
+    if (permissionPreset !== void 0) {
+      const agent = agentCtx.agent;
+      if (agent === void 0) throw new Error("weixin-channel: Agent setup context has no Agent");
+      this.ctx.permissionPresets.set(agent.session, permissionPreset);
+    }
+  }
+  async collectReply(agent, events, userMessageId) {
+    const texts = [];
+    const images = [];
+    const userIndex = events.findIndex((event) => event.type === "user/message" && event.data.id === userMessageId);
+    let turn;
+    for (let index = userIndex; index >= 0; index -= 1) {
+      const event = events[index];
+      if (event?.type !== "turn/start") continue;
+      turn = event.data.turn;
+      break;
+    }
+    const finalTurn = turn === void 0 ? void 0 : [...events].reverse().find((event) => event.type === "turn/end" && event.data.turn === turn);
+    const finalMessage = turn === void 0 ? void 0 : [...events].reverse().find((event) => event.type === "assistant/message" && event.data.turn === turn);
+    if (finalMessage?.type === "assistant/message" && !finalMessage.data.message.content.some((block) => block.type === "tool-call")) {
+      for (const block of finalMessage.data.message.content) {
+        if (block.type === "text" && block.text.trim()) texts.push(block.text.trim());
+        if (block.type === "image") {
+          const stored = await this.ctx.attachments.readImage(block.attachment);
+          images.push({
+            data: stored.data,
+            mediaType: stored.ref.mediaType,
+            ...stored.ref.name === void 0 ? {} : { name: stored.ref.name }
+          });
+        }
+      }
+    }
+    if (texts.length === 0 && finalTurn?.type === "turn/end" && finalTurn.data.reason.kind === "error") {
+      return { text: `\u5904\u7406\u5931\u8D25\uFF08${finalTurn.data.reason.error.code}\uFF09\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002`, images };
+    }
+    if (texts.length === 0 && images.length === 0) {
+      return { text: "\u5904\u7406\u5B8C\u6210\uFF0C\u4F46\u6CA1\u6709\u751F\u6210\u53EF\u53D1\u9001\u7684\u5185\u5BB9\u3002", images };
+    }
+    return { text: texts.join("\n\n"), images };
+  }
+  async collectLatestReply(agent, events) {
+    const finalTurn = [...events].reverse().find((event) => event.type === "turn/end");
+    if (finalTurn?.type !== "turn/end") return void 0;
+    const finalMessage = [...events].reverse().find((event) => event.type === "assistant/message" && event.data.turn === finalTurn.data.turn);
+    const texts = [];
+    const images = [];
+    if (finalMessage?.type === "assistant/message" && !finalMessage.data.message.content.some((block) => block.type === "tool-call")) {
+      for (const block of finalMessage.data.message.content) {
+        if (block.type === "text" && block.text.trim()) texts.push(block.text.trim());
+        if (block.type === "image") {
+          const stored = await this.ctx.attachments.readImage(block.attachment);
+          images.push({
+            data: stored.data,
+            mediaType: stored.ref.mediaType,
+            ...stored.ref.name === void 0 ? {} : { name: stored.ref.name }
+          });
+        }
+      }
+    }
+    if (texts.length === 0 && images.length === 0 && finalTurn.data.reason.kind === "error") {
+      return { text: `\u5904\u7406\u5931\u8D25\uFF08${finalTurn.data.reason.error.code}\uFF09\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002`, images };
+    }
+    return texts.length === 0 && images.length === 0 ? void 0 : { text: texts.join("\n\n"), images };
+  }
+};
 
 // src/state.ts
 import { chmod, mkdir as mkdir2, open as open3, readFile, rename, unlink } from "fs/promises";
@@ -1730,6 +2152,7 @@ var Config = z.object({
   autoLogin: z.boolean().default(false),
   accessPolicy: z.union(["open", "allowlist", "disabled"]).default("open"),
   allowFrom: z.array(z.string()).default([]),
+  liveProgress: z.boolean().default(true),
   imageInputMode: z.union(["auto", "always", "never"]).default("auto"),
   maxInboundFiles: z.number().step(1).min(1).max(20).default(10),
   maxInboundFileBytes: z.number().step(1).min(1024).max(WEIXIN_FILE_MAX_BYTES).default(30 * 1024 * 1024),
